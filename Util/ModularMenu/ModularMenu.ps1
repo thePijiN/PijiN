@@ -3780,7 +3780,7 @@ function Invoke-DefenderTrust {
             New-Item -Path $storeDir -ItemType Directory -Force | Out-Null
         }
 
-        $json = ConvertTo-Json -InputObject @($rules) -Depth 5
+        $json = ConvertTo-Json -InputObject @($rules) -Depth 6
         Set-Content -LiteralPath $storeFile -Value $json -Encoding UTF8 -Force
     }
 
@@ -3788,6 +3788,21 @@ function Invoke-DefenderTrust {
         if ($customName) { return $customName.Trim() }
         $leaf = Split-Path -Path $resolvedPath -Leaf
         return "TrustedBlock - $leaf"
+    }
+
+    function Get-ApplicablePrograms([string]$resolvedPath) {
+        $item = Get-Item -LiteralPath $resolvedPath -ErrorAction Stop
+        if (-not $item.PSIsContainer) {
+            if ($item.Extension -ieq '.exe') {
+                return @($item.FullName)
+            }
+            return @()
+        }
+
+        $exes = Get-ChildItem -LiteralPath $resolvedPath -Filter '*.exe' -Recurse -File -ErrorAction Stop |
+                ForEach-Object { $_.FullName } |
+                Sort-Object -Unique
+        return @($exes)
     }
 
     function Test-FirewallRuleExists([string]$displayName) {
@@ -3801,23 +3816,35 @@ function Invoke-DefenderTrust {
         Get-NetFirewallRule -DisplayName $displayName -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction Stop
     }
 
+    function Get-TrackedRuleNames([object]$ruleEntry) {
+        $names = [System.Collections.Generic.List[string]]::new()
+        if ($ruleEntry.InboundRuleName)  { $names.Add([string]$ruleEntry.InboundRuleName)  }
+        if ($ruleEntry.OutboundRuleName) { $names.Add([string]$ruleEntry.OutboundRuleName) }
+        if ($ruleEntry.FirewallRuleNames) {
+            foreach ($n in @($ruleEntry.FirewallRuleNames)) {
+                if (-not [string]::IsNullOrWhiteSpace([string]$n)) {
+                    $names.Add([string]$n)
+                }
+            }
+        }
+        return @($names | Select-Object -Unique)
+    }
+
     function Get-RuleNameConflicts(
         [string]$resolvedPath,
-        [string]$inRuleName,
-        [string]$outRuleName,
+        [string[]]$candidateNames,
         [array]$trackedRules
     ) {
         $conflicts = [System.Collections.Generic.List[string]]::new()
 
-        $candidateNames = [System.Collections.Generic.List[string]]::new()
-        if ($inRuleName)  { $candidateNames.Add($inRuleName)  }
-        if ($outRuleName) { $candidateNames.Add($outRuleName) }
+        foreach ($candName in @($candidateNames | Select-Object -Unique)) {
+            if ([string]::IsNullOrWhiteSpace($candName)) { continue }
 
-        foreach ($candName in $candidateNames) {
             foreach ($tr in $trackedRules) {
                 $sameTarget = ($tr.TargetPath -ieq $resolvedPath)
                 if (-not $sameTarget) {
-                    if ($tr.InboundRuleName -ieq $candName -or $tr.OutboundRuleName -ieq $candName) {
+                    $trNames = @(Get-TrackedRuleNames $tr)
+                    if ($trNames -contains $candName) {
                         $conflicts.Add("'$candName' is already tracked for '$($tr.TargetPath)'")
                     }
                 }
@@ -3826,9 +3853,12 @@ function Invoke-DefenderTrust {
             if (Test-FirewallRuleExists $candName) {
                 $ownedBySameTracked = $false
                 foreach ($tr in $trackedRules) {
-                    if ($tr.TargetPath -ieq $resolvedPath -and ($tr.InboundRuleName -ieq $candName -or $tr.OutboundRuleName -ieq $candName)) {
-                        $ownedBySameTracked = $true
-                        break
+                    if ($tr.TargetPath -ieq $resolvedPath) {
+                        $trNames = @(Get-TrackedRuleNames $tr)
+                        if ($trNames -contains $candName) {
+                            $ownedBySameTracked = $true
+                            break
+                        }
                     }
                 }
                 if (-not $ownedBySameTracked) {
@@ -3861,10 +3891,21 @@ function Invoke-DefenderTrust {
                 $numStr = "$($i + 1)"
                 $pad    = ' ' * ($maxNum - $numStr.Length)
 
+                $fwNames  = @(Get-TrackedRuleNames $item)
+                $ruleCount = $fwNames.Count
                 $dirs = [System.Collections.Generic.List[string]]::new()
-                if ($item.InboundRuleName)  { $dirs.Add('In')  }
-                if ($item.OutboundRuleName) { $dirs.Add('Out') }
-                $dirText = if ($dirs.Count -gt 0) { "Block: $($dirs -join '+')" } else { 'Defender Only' }
+                if ($item.BlockInbound)  { $dirs.Add('In')  }
+                if ($item.BlockOutbound) { $dirs.Add('Out') }
+                if ($dirs.Count -eq 0) {
+                    if ($item.InboundRuleName)  { $dirs.Add('In')  }
+                    if ($item.OutboundRuleName) { $dirs.Add('Out') }
+                }
+
+                $dirText = if ($dirs.Count -gt 0) {
+                    "Block: $($dirs -join '+') [$ruleCount rule$(if ($ruleCount -ne 1) { 's' })]"
+                } else {
+                    'Defender Only'
+                }
 
                 Write-Host "$pad  [" -NoNewline -ForegroundColor DarkGray
                 Write-Host $numStr -NoNewline -ForegroundColor DarkYellow
@@ -3892,17 +3933,15 @@ function Invoke-DefenderTrust {
             }
 
             $targetRule = $rules[$parsed - 1]
+            $fwToRemove = @(Get-TrackedRuleNames $targetRule)
 
             Clear-Host
             Write-Host ""
             Write-Host "  Confirm removal of tracked rule:" -ForegroundColor Yellow
             Write-Host "  - Target Path:          $($targetRule.TargetPath)" -ForegroundColor DarkCyan
             Write-Host "  - Defender Exclusion:   $($targetRule.ExclusionPath)" -ForegroundColor DarkCyan
-            if ($targetRule.InboundRuleName) {
-                Write-Host "  - Firewall Rule (In):   $($targetRule.InboundRuleName)" -ForegroundColor DarkCyan
-            }
-            if ($targetRule.OutboundRuleName) {
-                Write-Host "  - Firewall Rule (Out):  $($targetRule.OutboundRuleName)" -ForegroundColor DarkCyan
+            if ($fwToRemove.Count -gt 0) {
+                Write-Host "  - Firewall Rules:       $($fwToRemove.Count) rule(s) under '$($targetRule.RuleBaseName)'" -ForegroundColor DarkCyan
             }
             Write-Host ""
             Write-Host "  Press " -NoNewline -ForegroundColor DarkGray
@@ -3916,13 +3955,11 @@ function Invoke-DefenderTrust {
 
             Write-Host ""
             try {
-                if ($targetRule.InboundRuleName) {
-                    Remove-FirewallRuleIfExists $targetRule.InboundRuleName
-                    Write-Host "  [+] Removed inbound rule: $($targetRule.InboundRuleName)" -ForegroundColor Green
+                foreach ($fwName in $fwToRemove) {
+                    Remove-FirewallRuleIfExists $fwName
                 }
-                if ($targetRule.OutboundRuleName) {
-                    Remove-FirewallRuleIfExists $targetRule.OutboundRuleName
-                    Write-Host "  [+] Removed outbound rule: $($targetRule.OutboundRuleName)" -ForegroundColor Green
+                if ($fwToRemove.Count -gt 0) {
+                    Write-Host "  [+] Removed $($fwToRemove.Count) firewall rule(s)." -ForegroundColor Green
                 }
                 if ($targetRule.ExclusionPath) {
                     Remove-MpPreference -ExclusionPath $targetRule.ExclusionPath -ErrorAction Stop
@@ -4058,12 +4095,55 @@ function Invoke-DefenderTrust {
                 continue
             }
 
-            $resolvedPath = (Resolve-Path -LiteralPath $cfg.TargetPath).Path
-            $baseName     = Get-BaseRuleName $resolvedPath $cfg.RuleName
-            $inRuleName   = if ($cfg.BlockInbound)  { "$baseName (Inbound)"  } else { $null }
-            $outRuleName  = if ($cfg.BlockOutbound) { "$baseName (Outbound)" } else { $null }
+            $resolvedPath   = (Resolve-Path -LiteralPath $cfg.TargetPath).Path
+            $targetItem     = Get-Item -LiteralPath $resolvedPath -ErrorAction Stop
+            $isDirectory    = [bool]$targetItem.PSIsContainer
+            $baseName       = Get-BaseRuleName $resolvedPath $cfg.RuleName
+            $effectiveGroup = if ($cfg.FirewallGroup) { $cfg.FirewallGroup.Trim() } elseif ($isDirectory) { $baseName } else { $null }
 
-            $conflicts = @(Get-RuleNameConflicts $resolvedPath $inRuleName $outRuleName $existingRules)
+            $programs = @(Get-ApplicablePrograms $resolvedPath)
+            $blockFw  = ($cfg.BlockInbound -or $cfg.BlockOutbound)
+
+            if ($blockFw -and $programs.Count -eq 0) {
+                Write-Host "`n  No .exe files found at target for firewall blocking." -ForegroundColor Red
+                Start-Sleep -Milliseconds 900
+                continue
+            }
+
+            $ruleSpecs = [System.Collections.Generic.List[hashtable]]::new()
+            $candidateNames = [System.Collections.Generic.List[string]]::new()
+
+            if ($blockFw) {
+                if ($isDirectory) {
+                    foreach ($exePath in $programs) {
+                        $exeLeaf = [System.IO.Path]::GetFileNameWithoutExtension($exePath)
+                        if ($cfg.BlockInbound) {
+                            $rName = "$baseName [$exeLeaf] (Inbound)"
+                            $ruleSpecs.Add(@{ DisplayName = $rName; Direction = 'Inbound'; Program = $exePath })
+                            $candidateNames.Add($rName)
+                        }
+                        if ($cfg.BlockOutbound) {
+                            $rName = "$baseName [$exeLeaf] (Outbound)"
+                            $ruleSpecs.Add(@{ DisplayName = $rName; Direction = 'Outbound'; Program = $exePath })
+                            $candidateNames.Add($rName)
+                        }
+                    }
+                } else {
+                    $progPath = $programs[0]
+                    if ($cfg.BlockInbound) {
+                        $rName = "$baseName (Inbound)"
+                        $ruleSpecs.Add(@{ DisplayName = $rName; Direction = 'Inbound'; Program = $progPath })
+                        $candidateNames.Add($rName)
+                    }
+                    if ($cfg.BlockOutbound) {
+                        $rName = "$baseName (Outbound)"
+                        $ruleSpecs.Add(@{ DisplayName = $rName; Direction = 'Outbound'; Program = $progPath })
+                        $candidateNames.Add($rName)
+                    }
+                }
+            }
+
+            $conflicts = @(Get-RuleNameConflicts $resolvedPath $candidateNames.ToArray() $existingRules)
             if ($conflicts.Count -gt 0) {
                 Clear-Host
                 Write-Host ""
@@ -4081,13 +4161,12 @@ function Invoke-DefenderTrust {
             Write-Host ""
             Write-Host "  Planned actions (Defender stays enabled):" -ForegroundColor DarkGray
             Write-Host "  - Add Defender ExclusionPath: `"$resolvedPath`"" -ForegroundColor DarkCyan
-            if ($inRuleName) {
-                Write-Host "  - Block Inbound rule:  `"$inRuleName`"" -ForegroundColor DarkCyan
-            }
-            if ($outRuleName) {
-                Write-Host "  - Block Outbound rule: `"$outRuleName`"" -ForegroundColor DarkCyan
-            }
-            if (-not $inRuleName -and -not $outRuleName) {
+            if ($blockFw) {
+                Write-Host "  - Create $($ruleSpecs.Count) firewall rule(s) across $($programs.Count) executable(s) under '$baseName'" -ForegroundColor DarkCyan
+                if ($effectiveGroup) {
+                    Write-Host "  - Firewall Group: `"$effectiveGroup`"" -ForegroundColor DarkCyan
+                }
+            } else {
                 Write-Host "  - Firewall rules: None (network traffic unrestricted)" -ForegroundColor DarkGray
             }
 
@@ -4106,40 +4185,32 @@ function Invoke-DefenderTrust {
                 # Clean up any prior firewall rules bound to this exact TargetPath before creating new ones
                 foreach ($existing in $existingRules) {
                     if ($existing.TargetPath -ieq $resolvedPath) {
-                        if ($existing.InboundRuleName)  { Remove-FirewallRuleIfExists $existing.InboundRuleName  }
-                        if ($existing.OutboundRuleName) { Remove-FirewallRuleIfExists $existing.OutboundRuleName }
+                        foreach ($oldName in @(Get-TrackedRuleNames $existing)) {
+                            Remove-FirewallRuleIfExists $oldName
+                        }
                     }
                 }
 
                 Add-MpPreference -ExclusionPath $resolvedPath -ErrorAction Stop
                 Write-Host "  [+] Added Defender ExclusionPath: $resolvedPath" -ForegroundColor Green
 
-                if ($inRuleName) {
-                    $inParams = @{
-                        DisplayName = $inRuleName
-                        Direction   = 'Inbound'
-                        Program     = $resolvedPath
+                $createdRuleNames = [System.Collections.Generic.List[string]]::new()
+                foreach ($spec in $ruleSpecs) {
+                    $fwParams = @{
+                        DisplayName = $spec.DisplayName
+                        Direction   = $spec.Direction
+                        Program     = $spec.Program
                         Action      = 'Block'
                         Profile     = 'Any'
                         Enabled     = 'True'
                     }
-                    if ($cfg.FirewallGroup) { $inParams['Group'] = $cfg.FirewallGroup }
-                    New-NetFirewallRule @inParams -ErrorAction Stop | Out-Null
-                    Write-Host "  [+] Blocked Inbound traffic: $inRuleName" -ForegroundColor Green
+                    if ($effectiveGroup) { $fwParams['Group'] = $effectiveGroup }
+                    New-NetFirewallRule @fwParams -ErrorAction Stop | Out-Null
+                    $createdRuleNames.Add($spec.DisplayName)
                 }
 
-                if ($outRuleName) {
-                    $outParams = @{
-                        DisplayName = $outRuleName
-                        Direction   = 'Outbound'
-                        Program     = $resolvedPath
-                        Action      = 'Block'
-                        Profile     = 'Any'
-                        Enabled     = 'True'
-                    }
-                    if ($cfg.FirewallGroup) { $outParams['Group'] = $cfg.FirewallGroup }
-                    New-NetFirewallRule @outParams -ErrorAction Stop | Out-Null
-                    Write-Host "  [+] Blocked Outbound traffic: $outRuleName" -ForegroundColor Green
+                if ($createdRuleNames.Count -gt 0) {
+                    Write-Host "  [+] Created $($createdRuleNames.Count) firewall rule(s)." -ForegroundColor Green
                 }
 
                 $updatedRules = [System.Collections.Generic.List[object]]::new()
@@ -4150,13 +4221,17 @@ function Invoke-DefenderTrust {
                 }
 
                 $updatedRules.Add([ordered]@{
-                    Id               = [guid]::NewGuid().ToString()
-                    CreatedAt        = (Get-Date).ToString('o')
-                    TargetPath       = $resolvedPath
-                    ExclusionPath    = $resolvedPath
-                    InboundRuleName  = $inRuleName
-                    OutboundRuleName = $outRuleName
-                    FirewallGroup    = $cfg.FirewallGroup
+                    Id                = [guid]::NewGuid().ToString()
+                    CreatedAt         = (Get-Date).ToString('o')
+                    TargetPath        = $resolvedPath
+                    IsDirectory       = $isDirectory
+                    ExclusionPath     = $resolvedPath
+                    RuleBaseName      = $baseName
+                    BlockInbound      = [bool]$cfg.BlockInbound
+                    BlockOutbound     = [bool]$cfg.BlockOutbound
+                    ProgramPaths      = @($programs)
+                    FirewallRuleNames = @($createdRuleNames)
+                    FirewallGroup     = $effectiveGroup
                 })
 
                 Save-TrackedRules $updatedRules.ToArray()
