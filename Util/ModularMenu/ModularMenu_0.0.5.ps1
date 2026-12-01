@@ -11,11 +11,11 @@
 #     /__/:/       \  \::/       \__\::/       \  \::/       \  \:\     /__/:/       |__|:|~                 /__/:/       \  \:\         /__/:/       \  \::/   
 #     \__\/         \__\/            ~~         \__\/         \__\/     \__\/         \__\|                  \__\/         \__\/         \__\/         \__\/    
 # MODULAR MENU - Powershell 5.1 Utility by PijiN
-$ScriptVersion = '0.0.4' 
+$ScriptVersion = '0.0.5' 
 
 # region ~ Pre-Flight ~
 # Self-Update
-$psmmSelfUpdate = $true
+$psmmSelfUpdate = $false
 $selfUpdateUrl = 'https://raw.githubusercontent.com/thePijiN/PijiN/refs/heads/main/Util/ModularMenu/ModularMenu.ps1'
 
 function Invoke-PsmmSelfUpdate {
@@ -4525,4 +4525,4 @@ Show-Menu -MenuKey $script:MenuConfig.Settings.RootMenu
 # 0.0.2 - 05/24/2026 - Improved Header formatting, improved Set-PowerPlan function
 # 0.0.3 - 06/12/2026 - Improved header. Improved some functions. Added some new functions(Send-ToastNotification, Watch-LogFile, Invoke-LaunchScriptManager, Invoke-TaskCreator)/options to invoke them. Tweaked some menus.
 # 0.0.4 - 07/18/2026 - Added Games Menu. Added Configurizer Menu. Added Build Report option. Color tweaks.
-# 0.0.5 - 11/30/2026 - Added Invoke-DefenderTrust to Utility menu. 
+# 0.0.5 - 11/30/2026 - Added pre-flight region with self-update logic. Added Invoke-DefenderTrust to Utility menu. 
