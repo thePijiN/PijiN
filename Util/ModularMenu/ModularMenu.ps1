@@ -11,7 +11,86 @@
 #     /__/:/       \  \::/       \__\::/       \  \::/       \  \:\     /__/:/       |__|:|~                 /__/:/       \  \:\         /__/:/       \  \::/   
 #     \__\/         \__\/            ~~         \__\/         \__\/     \__\/         \__\|                  \__\/         \__\/         \__\/         \__\/    
 # MODULAR MENU - Powershell 5.1 Utility by PijiN
-$ScriptVersion = '0.0.4' 
+$ScriptVersion = '0.0.5' 
+
+# region ~ Pre-Flight ~
+# Self-Update
+$psmmSelfUpdate = $true
+$selfUpdateUrl = 'https://raw.githubusercontent.com/thePijiN/PijiN/refs/heads/main/Util/ModularMenu/ModularMenu.ps1'
+
+function Invoke-PsmmSelfUpdate {
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]$CurrentVersion,
+
+        [Parameter(Mandatory = $true)]
+        [string]$UpdateUrl,
+
+        [string]$ScriptPath = $PSCommandPath,
+
+        [string[]]$BoundArgs = @()
+    )
+
+    if ([string]::IsNullOrWhiteSpace($UpdateUrl)) { return }
+    if ([string]::IsNullOrWhiteSpace($ScriptPath) -or -not (Test-Path -LiteralPath $ScriptPath)) { return }
+
+    try {
+        $resp = Invoke-WebRequest -Uri $UpdateUrl -UseBasicParsing -ErrorAction Stop
+        $content = $resp.Content
+        if ([string]::IsNullOrWhiteSpace($content)) { return }
+
+        # Inspect only the first 20 lines for $ScriptVersion = '<ver>'
+        $lines = ($content -split "\r?\n") | Select-Object -First 20
+        $versionLine = $lines | Where-Object { $_ -match '^\s*\$ScriptVersion\s*=\s*[''"]([^''"]+)[''"]' } | Select-Object -First 1
+        if (-not $versionLine) { return }
+
+        if ($versionLine -notmatch '^\s*\$ScriptVersion\s*=\s*[''"]([^''"]+)[''"]') { return }
+        $remoteVerStr = $Matches[1].Trim()
+
+        $localVer  = [version]$CurrentVersion
+        $remoteVer = [version]$remoteVerStr
+
+        if ($remoteVer -le $localVer) { return }
+
+        Write-Host "  [*] Updating script: v$localVer -> v$remoteVer..." -ForegroundColor Cyan
+
+        $stagingPath = "$ScriptPath.update.tmp"
+        Set-Content -LiteralPath $stagingPath -Value $content -Encoding UTF8 -Force
+
+        # Stage replacement and relaunch after a short pause so the current process exits cleanly
+        $escapedScript  = $ScriptPath  -replace "'", "''"
+        $escapedStaging = $stagingPath -replace "'", "''"
+        $argSuffix      = if ($BoundArgs.Count -gt 0) {
+            ' ' + (($BoundArgs | ForEach-Object { "'" + ($_ -replace "'", "''") + "'" }) -join ' ')
+        } else {
+            ''
+        }
+
+        $relaunchCmd = @"
+Start-Sleep -Milliseconds 350
+Move-Item -LiteralPath '$escapedStaging' -Destination '$escapedScript' -Force
+& '$escapedScript'$argSuffix
+"@
+
+        $bytes   = [System.Text.Encoding]::Unicode.GetBytes($relaunchCmd)
+        $encoded = [Convert]::ToBase64String($bytes)
+
+        Start-Process -FilePath 'powershell.exe' `
+            -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand $encoded" `
+            -ErrorAction Stop | Out-Null
+
+        exit 0
+    } catch {
+        Write-Warning "Self-update check skipped: $_"
+    }
+}
+
+if ($psmmSelfUpdate) {
+    Invoke-PsmmSelfUpdate -CurrentVersion $ScriptVersion -UpdateUrl $selfUpdateUrl -ScriptPath $PSCommandPath -BoundArgs $args
+}
+#endregion
+
 # region ### Mainmenu Header ###
 function DetectActivTrak { return Test-Path "C:\Windows\SysWOW64\aamdata\atutil.exe" }
 function DetectBlackpoint { return Test-Path "C:\Program Files (x86)\Blackpoint" }
