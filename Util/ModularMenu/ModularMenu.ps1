@@ -378,6 +378,7 @@ $script:MenuConfig = @{
                 @{ Label = 'Remove All Printers';            Desc = 'Wipe printers/drivers (spares virtual ones)';   Action = { Reset-PrinterSubsystem } }
                 @{ Label = 'Manage Startup Items';           Desc = 'View/disable reg, folder, and task startups';   Action = { Manage-StartupItems } }
                 @{ Label = 'Separator';                      Color = 'Red'; Desc = '==>  Tools  <==';                Separator = $true }
+				@{ Label = 'DefenderTrust'; 				 Desc = 'Keep a file safe from Defender, and network traffic';Action = { Invoke-DefenderTrust } }
 				@{ Label = 'PS2EXE Compiler'; 				 Desc = 'Guided ps2exe wrapper'; 						 Action = { Invoke-PS2EXE } }
 				@{ Label = 'Image Resizer'; 				 Desc = 'Supply image, redefine height/width'; 			 Action = { Invoke-ImageResizer } }
                 @{ Label = 'Open Shell as SYSTEM';           Desc = 'Launch PS or CMD via scheduled task';           Action = { Open-AsSystem } }
@@ -3630,6 +3631,494 @@ function Invoke-TaskCreator {
         }
     }
 }
+function Invoke-DefenderTrust {
+
+    $cfg = [ordered]@{
+        TargetPath     = $null
+        BlockInbound   = $false
+        BlockOutbound  = $false
+        RuleName       = $null
+        FirewallGroup  = $null
+    }
+
+    $storeDir  = Join-Path -Path $env:TEMP -ChildPath 'PSMM\scripts\DefenderTrust'
+    $storeFile = Join-Path -Path $storeDir -ChildPath 'rules.json'
+
+    # Rows defined once at scope level - never inside a function that returns them
+    $script:defenderTrustRows = $null
+
+    function ValueDisplay($val, $type) {
+        switch ($type) {
+            'bool'   {
+                if ($val) { return @{ Text = 'Yes';  Color = 'Green'    } }
+                else      { return @{ Text = 'No';   Color = 'Red'      } }
+            }
+            'path'   {
+                if ($val) { return @{ Text = $val;   Color = 'DarkGray' } }
+                else      { return @{ Text = '?';    Color = 'DarkRed'  } }
+            }
+            'string' {
+                if ($val) { return @{ Text = $val;   Color = 'DarkGray' } }
+                else      { return @{ Text = 'Auto'; Color = 'Cyan'     } }
+            }
+        }
+    }
+
+    function Load-TrackedRules {
+        if (-not (Test-Path -LiteralPath $storeFile)) {
+            return @()
+        }
+
+        try {
+            $raw = Get-Content -LiteralPath $storeFile -Raw -ErrorAction Stop
+            if ([string]::IsNullOrWhiteSpace($raw)) {
+                return @()
+            }
+            $parsed = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
+            if ($null -eq $parsed) {
+                return @()
+            }
+            if ($parsed -is [System.Array]) {
+                return @($parsed)
+            }
+            return @($parsed)
+        } catch {
+            Write-Host "`n  [!] Failed to read rules store: $_" -ForegroundColor Red
+            Start-Sleep -Milliseconds 900
+            return @()
+        }
+    }
+
+    function Save-TrackedRules([array]$rules) {
+        if (-not $rules -or $rules.Count -eq 0) {
+            if (Test-Path -LiteralPath $storeFile) {
+                Remove-Item -LiteralPath $storeFile -Force -ErrorAction SilentlyContinue
+            }
+            return
+        }
+
+        if (-not (Test-Path -LiteralPath $storeDir)) {
+            New-Item -Path $storeDir -ItemType Directory -Force | Out-Null
+        }
+
+        $json = ConvertTo-Json -InputObject @($rules) -Depth 5
+        Set-Content -LiteralPath $storeFile -Value $json -Encoding UTF8 -Force
+    }
+
+    function Get-BaseRuleName($resolvedPath, $customName) {
+        if ($customName) { return $customName.Trim() }
+        $leaf = Split-Path -Path $resolvedPath -Leaf
+        return "TrustedBlock - $leaf"
+    }
+
+    function Test-FirewallRuleExists([string]$displayName) {
+        if ([string]::IsNullOrWhiteSpace($displayName)) { return $false }
+        $existing = Get-NetFirewallRule -DisplayName $displayName -ErrorAction SilentlyContinue
+        return ($null -ne $existing -and @($existing).Count -gt 0)
+    }
+
+    function Remove-FirewallRuleIfExists([string]$displayName) {
+        if ([string]::IsNullOrWhiteSpace($displayName)) { return }
+        Get-NetFirewallRule -DisplayName $displayName -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction Stop
+    }
+
+    function Get-RuleNameConflicts(
+        [string]$resolvedPath,
+        [string]$inRuleName,
+        [string]$outRuleName,
+        [array]$trackedRules
+    ) {
+        $conflicts = [System.Collections.Generic.List[string]]::new()
+
+        $candidateNames = [System.Collections.Generic.List[string]]::new()
+        if ($inRuleName)  { $candidateNames.Add($inRuleName)  }
+        if ($outRuleName) { $candidateNames.Add($outRuleName) }
+
+        foreach ($candName in $candidateNames) {
+            foreach ($tr in $trackedRules) {
+                $sameTarget = ($tr.TargetPath -ieq $resolvedPath)
+                if (-not $sameTarget) {
+                    if ($tr.InboundRuleName -ieq $candName -or $tr.OutboundRuleName -ieq $candName) {
+                        $conflicts.Add("'$candName' is already tracked for '$($tr.TargetPath)'")
+                    }
+                }
+            }
+
+            if (Test-FirewallRuleExists $candName) {
+                $ownedBySameTracked = $false
+                foreach ($tr in $trackedRules) {
+                    if ($tr.TargetPath -ieq $resolvedPath -and ($tr.InboundRuleName -ieq $candName -or $tr.OutboundRuleName -ieq $candName)) {
+                        $ownedBySameTracked = $true
+                        break
+                    }
+                }
+                if (-not $ownedBySameTracked) {
+                    $conflicts.Add("'$candName' already exists in Windows Firewall")
+                }
+            }
+        }
+
+        return @($conflicts | Select-Object -Unique)
+    }
+
+    function Invoke-ManageRulesMenu {
+        $exitKey = $script:MenuConfig.Settings.ExitKey
+
+        while ($true) {
+            $rules = @(Load-TrackedRules)
+            if ($rules.Count -eq 0) {
+                Save-TrackedRules @()
+                return
+            }
+
+            Clear-Host
+            Write-Host "  Manage Trusted Rules" -ForegroundColor Cyan
+            Write-Host "  $('-' * 52)" -ForegroundColor DarkGray
+            Write-Host ""
+
+            $maxNum = "$($rules.Count)".Length
+            for ($i = 0; $i -lt $rules.Count; $i++) {
+                $item   = $rules[$i]
+                $numStr = "$($i + 1)"
+                $pad    = ' ' * ($maxNum - $numStr.Length)
+
+                $dirs = [System.Collections.Generic.List[string]]::new()
+                if ($item.InboundRuleName)  { $dirs.Add('In')  }
+                if ($item.OutboundRuleName) { $dirs.Add('Out') }
+                $dirText = if ($dirs.Count -gt 0) { "Block: $($dirs -join '+')" } else { 'Defender Only' }
+
+                Write-Host "$pad  [" -NoNewline -ForegroundColor DarkGray
+                Write-Host $numStr -NoNewline -ForegroundColor DarkYellow
+                Write-Host "] " -NoNewline -ForegroundColor DarkGray
+                Write-Host $item.TargetPath -NoNewline -ForegroundColor Gray
+                Write-Host " (" -NoNewline -ForegroundColor DarkGray
+                Write-Host $dirText -NoNewline -ForegroundColor Cyan
+                Write-Host ")" -ForegroundColor DarkGray
+            }
+
+            Write-Host ""
+            Write-Host "  $('-' * 52)" -ForegroundColor DarkGray
+            Write-Host "  Select a number to remove, or [" -NoNewline -ForegroundColor DarkGray
+            Write-Host $exitKey -NoNewline -ForegroundColor DarkYellow
+            Write-Host "] to go back." -ForegroundColor DarkGray
+
+            $sel = (Read-Host "`n  ::").Trim()
+            if ($sel -ieq $exitKey) { return }
+
+            $parsed = 0
+            if (-not [int]::TryParse($sel, [ref]$parsed) -or $parsed -lt 1 -or $parsed -gt $rules.Count) {
+                Write-Host "`n  Invalid selection." -ForegroundColor Red
+                Start-Sleep -Milliseconds 800
+                continue
+            }
+
+            $targetRule = $rules[$parsed - 1]
+
+            Clear-Host
+            Write-Host ""
+            Write-Host "  Confirm removal of tracked rule:" -ForegroundColor Yellow
+            Write-Host "  - Target Path:          $($targetRule.TargetPath)" -ForegroundColor DarkCyan
+            Write-Host "  - Defender Exclusion:   $($targetRule.ExclusionPath)" -ForegroundColor DarkCyan
+            if ($targetRule.InboundRuleName) {
+                Write-Host "  - Firewall Rule (In):   $($targetRule.InboundRuleName)" -ForegroundColor DarkCyan
+            }
+            if ($targetRule.OutboundRuleName) {
+                Write-Host "  - Firewall Rule (Out):  $($targetRule.OutboundRuleName)" -ForegroundColor DarkCyan
+            }
+            Write-Host ""
+            Write-Host "  Press " -NoNewline -ForegroundColor DarkGray
+            Write-Host "Y" -NoNewline -ForegroundColor Yellow
+            Write-Host " to delete, any other key to cancel..." -ForegroundColor DarkGray
+
+            $confirmKey = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
+            if ($confirmKey.Character -ne 'y' -and $confirmKey.Character -ne 'Y') {
+                continue
+            }
+
+            Write-Host ""
+            try {
+                if ($targetRule.InboundRuleName) {
+                    Remove-FirewallRuleIfExists $targetRule.InboundRuleName
+                    Write-Host "  [+] Removed inbound rule: $($targetRule.InboundRuleName)" -ForegroundColor Green
+                }
+                if ($targetRule.OutboundRuleName) {
+                    Remove-FirewallRuleIfExists $targetRule.OutboundRuleName
+                    Write-Host "  [+] Removed outbound rule: $($targetRule.OutboundRuleName)" -ForegroundColor Green
+                }
+                if ($targetRule.ExclusionPath) {
+                    Remove-MpPreference -ExclusionPath $targetRule.ExclusionPath -ErrorAction Stop
+                    Write-Host "  [+] Removed Defender ExclusionPath: $($targetRule.ExclusionPath)" -ForegroundColor Green
+                }
+
+                $remaining = [System.Collections.Generic.List[object]]::new()
+                for ($j = 0; $j -lt $rules.Count; $j++) {
+                    if ($j -ne ($parsed - 1)) {
+                        $remaining.Add($rules[$j])
+                    }
+                }
+
+                Save-TrackedRules $remaining.ToArray()
+                Write-Host "`n  [+] Rule removed." -ForegroundColor Green
+            } catch {
+                Write-Host "`n  [!] Failed to remove rule: $_" -ForegroundColor Red
+            }
+
+            Pause-Menu
+        }
+    }
+
+    function Build-Rows {
+        $script:defenderTrustRows = [System.Collections.Generic.List[hashtable]]::new()
+        $script:defenderTrustRows.Add(@{ Num = 1;     Label = 'Target Path       '; Val = $cfg.TargetPath;    Type = 'path';   Key = 'TargetPath'    })
+        $script:defenderTrustRows.Add(@{ Num = $null; Sep = $true })
+        $script:defenderTrustRows.Add(@{ Num = 2;     Label = 'Block Inbound     '; Val = $cfg.BlockInbound;  Type = 'bool';   Key = 'BlockInbound'  })
+        $script:defenderTrustRows.Add(@{ Num = 3;     Label = 'Block Outbound    '; Val = $cfg.BlockOutbound; Type = 'bool';   Key = 'BlockOutbound' })
+        $script:defenderTrustRows.Add(@{ Num = $null; Sep = $true })
+        $script:defenderTrustRows.Add(@{ Num = 4;     Label = 'Rule Name         '; Val = $cfg.RuleName;      Type = 'string'; Key = 'RuleName'      })
+        $script:defenderTrustRows.Add(@{ Num = 5;     Label = 'Firewall Group    '; Val = $cfg.FirewallGroup; Type = 'string'; Key = 'FirewallGroup' })
+        $script:defenderTrustRows.Add(@{ Num = $null; Sep = $true })
+    }
+
+    function Show-DefenderTrustMenu([bool]$hasRules) {
+        Clear-Host
+        Write-Host "  Defender Trust & Firewall" -ForegroundColor Cyan
+        Write-Host "  $('-' * 52)" -ForegroundColor DarkGray
+        Write-Host ""
+
+        $ready  = [bool]$cfg.TargetPath
+        $maxNum = ($script:defenderTrustRows | Where-Object { $_.Num } | ForEach-Object { "$($_.Num)".Length } | Measure-Object -Maximum).Maximum
+
+        foreach ($row in $script:defenderTrustRows) {
+            if ($row.Sep) {
+                Write-Host "  $('-' * 50)" -ForegroundColor DarkGray
+                continue
+            }
+            $numStr  = "$($row.Num)"
+            $pad     = ' ' * ($maxNum - $numStr.Length)
+            $display = ValueDisplay $row.Val $row.Type
+
+            Write-Host "$pad  [" -NoNewline -ForegroundColor DarkGray
+            Write-Host $numStr -NoNewline -ForegroundColor DarkYellow
+            Write-Host "] " -NoNewline -ForegroundColor DarkGray
+            Write-Host $row.Label -NoNewline -ForegroundColor Gray
+            Write-Host "= " -NoNewline -ForegroundColor DarkGray
+            Write-Host $display.Text -ForegroundColor $display.Color
+        }
+
+        if ($hasRules) {
+            Write-Host "  [" -NoNewline -ForegroundColor DarkGray
+            Write-Host "M" -NoNewline -ForegroundColor Cyan
+            Write-Host "] " -NoNewline -ForegroundColor DarkGray
+            Write-Host "MANAGE RULES" -ForegroundColor Cyan
+        }
+
+        Write-Host "  [" -NoNewline -ForegroundColor DarkGray
+        Write-Host "C" -NoNewline -ForegroundColor $(if ($ready) { 'Green' } else { 'DarkGray' })
+        Write-Host "] " -NoNewline -ForegroundColor DarkGray
+        if ($ready) {
+            Write-Host "APPLY" -ForegroundColor Green
+        } else {
+            Write-Host "APPLY   " -NoNewline -ForegroundColor DarkGray
+            Write-Host "(set Target Path first)" -ForegroundColor DarkGray
+        }
+
+        Write-Host ""
+        Write-Host "  $('-' * 52)" -ForegroundColor DarkGray
+        Write-Host "  Press " -NoNewline -ForegroundColor DarkGray
+        Write-Host "[$($script:MenuConfig.Settings.ExitKey)]" -NoNewline -ForegroundColor DarkYellow
+        Write-Host " to cancel." -ForegroundColor DarkGray
+    }
+
+    function Prompt-Value($label, $current) {
+        Write-Host ""
+        Write-Host "  $label" -ForegroundColor Cyan
+        if ($current) {
+            Write-Host "  Current: " -NoNewline -ForegroundColor DarkGray
+            Write-Host $current -ForegroundColor DarkGray
+            Write-Host "  (leave blank to clear)" -ForegroundColor DarkGray
+        }
+        $val = (Read-Host "  >").Trim().Trim('"')
+        if ($val -eq '' -and $current) { return $null }
+        if ($val -eq '')               { return $current }
+        return $val
+    }
+
+    $exitKey = $script:MenuConfig.Settings.ExitKey
+
+    # --- Main loop ---
+    while ($true) {
+        $existingRules = @(Load-TrackedRules)
+        $hasRules      = ($existingRules.Count -gt 0)
+
+        Build-Rows
+        Show-DefenderTrustMenu $hasRules
+        $choice = (Read-Host "`n  ::").Trim()
+
+        if ($choice -ieq $exitKey) { return }
+
+        if ($choice -ieq 'M') {
+            if (-not $hasRules) {
+                Write-Host "`n  No tracked rules to manage." -ForegroundColor Red
+                Start-Sleep -Milliseconds 800
+                continue
+            }
+            Invoke-ManageRulesMenu
+            continue
+        }
+
+        if ($choice -ieq 'C') {
+            if (-not $cfg.TargetPath) {
+                Write-Host "`n  Target Path is required." -ForegroundColor Red
+                Start-Sleep -Milliseconds 800
+                continue
+            }
+
+            if (-not (Test-Path -LiteralPath $cfg.TargetPath)) {
+                Write-Host "`n  Target Path does not exist." -ForegroundColor Red
+                Start-Sleep -Milliseconds 800
+                continue
+            }
+
+            $resolvedPath = (Resolve-Path -LiteralPath $cfg.TargetPath).Path
+            $baseName     = Get-BaseRuleName $resolvedPath $cfg.RuleName
+            $inRuleName   = if ($cfg.BlockInbound)  { "$baseName (Inbound)"  } else { $null }
+            $outRuleName  = if ($cfg.BlockOutbound) { "$baseName (Outbound)" } else { $null }
+
+            $conflicts = @(Get-RuleNameConflicts $resolvedPath $inRuleName $outRuleName $existingRules)
+            if ($conflicts.Count -gt 0) {
+                Clear-Host
+                Write-Host ""
+                Write-Host "  Rule name collision detected:" -ForegroundColor Red
+                foreach ($c in $conflicts) {
+                    Write-Host "  - $c" -ForegroundColor Yellow
+                }
+                Write-Host ""
+                Write-Host "  Set a unique Rule Name in [4] before applying." -ForegroundColor Gray
+                Pause-Menu
+                continue
+            }
+
+            Clear-Host
+            Write-Host ""
+            Write-Host "  Planned actions (Defender stays enabled):" -ForegroundColor DarkGray
+            Write-Host "  - Add Defender ExclusionPath: `"$resolvedPath`"" -ForegroundColor DarkCyan
+            if ($inRuleName) {
+                Write-Host "  - Block Inbound rule:  `"$inRuleName`"" -ForegroundColor DarkCyan
+            }
+            if ($outRuleName) {
+                Write-Host "  - Block Outbound rule: `"$outRuleName`"" -ForegroundColor DarkCyan
+            }
+            if (-not $inRuleName -and -not $outRuleName) {
+                Write-Host "  - Firewall rules: None (network traffic unrestricted)" -ForegroundColor DarkGray
+            }
+
+            Write-Host ""
+            Write-Host "  Press " -NoNewline -ForegroundColor DarkGray
+            Write-Host "Y" -NoNewline -ForegroundColor Yellow
+            Write-Host " to apply, any other key to go back..." -ForegroundColor DarkGray
+
+            $key = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
+            if ($key.Character -ne 'y' -and $key.Character -ne 'Y') { continue }
+
+            Write-Host ""
+            Write-Host "  Applying Defender exclusion and firewall rules..." -ForegroundColor DarkGray
+
+            try {
+                # Clean up any prior firewall rules bound to this exact TargetPath before creating new ones
+                foreach ($existing in $existingRules) {
+                    if ($existing.TargetPath -ieq $resolvedPath) {
+                        if ($existing.InboundRuleName)  { Remove-FirewallRuleIfExists $existing.InboundRuleName  }
+                        if ($existing.OutboundRuleName) { Remove-FirewallRuleIfExists $existing.OutboundRuleName }
+                    }
+                }
+
+                Add-MpPreference -ExclusionPath $resolvedPath -ErrorAction Stop
+                Write-Host "  [+] Added Defender ExclusionPath: $resolvedPath" -ForegroundColor Green
+
+                if ($inRuleName) {
+                    $inParams = @{
+                        DisplayName = $inRuleName
+                        Direction   = 'Inbound'
+                        Program     = $resolvedPath
+                        Action      = 'Block'
+                        Profile     = 'Any'
+                        Enabled     = 'True'
+                    }
+                    if ($cfg.FirewallGroup) { $inParams['Group'] = $cfg.FirewallGroup }
+                    New-NetFirewallRule @inParams -ErrorAction Stop | Out-Null
+                    Write-Host "  [+] Blocked Inbound traffic: $inRuleName" -ForegroundColor Green
+                }
+
+                if ($outRuleName) {
+                    $outParams = @{
+                        DisplayName = $outRuleName
+                        Direction   = 'Outbound'
+                        Program     = $resolvedPath
+                        Action      = 'Block'
+                        Profile     = 'Any'
+                        Enabled     = 'True'
+                    }
+                    if ($cfg.FirewallGroup) { $outParams['Group'] = $cfg.FirewallGroup }
+                    New-NetFirewallRule @outParams -ErrorAction Stop | Out-Null
+                    Write-Host "  [+] Blocked Outbound traffic: $outRuleName" -ForegroundColor Green
+                }
+
+                $updatedRules = [System.Collections.Generic.List[object]]::new()
+                foreach ($existing in $existingRules) {
+                    if ($existing.TargetPath -ine $resolvedPath) {
+                        $updatedRules.Add($existing)
+                    }
+                }
+
+                $updatedRules.Add([ordered]@{
+                    Id               = [guid]::NewGuid().ToString()
+                    CreatedAt        = (Get-Date).ToString('o')
+                    TargetPath       = $resolvedPath
+                    ExclusionPath    = $resolvedPath
+                    InboundRuleName  = $inRuleName
+                    OutboundRuleName = $outRuleName
+                    FirewallGroup    = $cfg.FirewallGroup
+                })
+
+                Save-TrackedRules $updatedRules.ToArray()
+                Write-Host "`n  [+] Done. Tracked in: $storeFile" -ForegroundColor Green
+            } catch {
+                Write-Host "`n  [!] Failed to apply changes: $_" -ForegroundColor Red
+            }
+
+            Pause-Menu
+            continue
+        }
+
+        $parsed = 0
+        if (-not [int]::TryParse($choice, [ref]$parsed)) {
+            Write-Host "`n  Invalid input." -ForegroundColor Red
+            Start-Sleep -Milliseconds 800
+            continue
+        }
+
+        $row = $script:defenderTrustRows | Where-Object { $_.Num -eq $parsed }
+        if (-not $row) {
+            Write-Host "`n  No item with that number." -ForegroundColor Red
+            Start-Sleep -Milliseconds 800
+            continue
+        }
+
+        switch ($row.Type) {
+            'path' {
+                $val = Prompt-Value $row.Label $cfg[$row.Key]
+                if ($val -and -not (Test-Path -LiteralPath $val)) {
+                    Write-Host "  [!] Path not found." -ForegroundColor Red
+                    Start-Sleep -Milliseconds 800
+                } else {
+                    $cfg[$row.Key] = $val
+                }
+            }
+            'string' { $cfg[$row.Key] = Prompt-Value $row.Label $cfg[$row.Key] }
+            'bool'   { $cfg[$row.Key] = -not $cfg[$row.Key] }
+        }
+    }
+}
 
 #endregion
 # region == Deployment ==
@@ -3957,3 +4446,4 @@ Show-Menu -MenuKey $script:MenuConfig.Settings.RootMenu
 # 0.0.2 - 05/24/2026 - Improved Header formatting, improved Set-PowerPlan function
 # 0.0.3 - 06/12/2026 - Improved header. Improved some functions. Added some new functions(Send-ToastNotification, Watch-LogFile, Invoke-LaunchScriptManager, Invoke-TaskCreator)/options to invoke them. Tweaked some menus.
 # 0.0.4 - 07/18/2026 - Added Games Menu. Added Configurizer Menu. Added Build Report option. Color tweaks.
+# 0.0.5 - 11/30/2026 - Added Invoke-DefenderTrust to Utility menu. 
